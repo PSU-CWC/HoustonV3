@@ -18,6 +18,10 @@ public:
 
     virtual void render() {};
 
+    // Called every main-loop iteration, also while the window is minimised.
+    // Must not call ImGui.
+    virtual void tick() {};
+
     virtual void stop() {};
 
 

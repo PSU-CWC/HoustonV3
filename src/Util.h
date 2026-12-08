@@ -3,10 +3,14 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#include <iostream>
+#include <chrono>
+#include <cctype>
 
 // Platform-specific includes for port detection
 #ifdef _WIN32
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
     #include <windows.h>
     #include <cstdio>
 #else
@@ -15,37 +19,48 @@
 
 namespace Util {
 
-    // --- NEW: Cross-platform port detection ---
+    inline void globInto(const char *pattern, std::vector<std::string> &out) {
+#ifndef _WIN32
+        glob_t glob_result;
+        if (glob(pattern, 0, nullptr, &glob_result) == 0) {
+            for (size_t i = 0; i < glob_result.gl_pathc; ++i) {
+                out.emplace_back(glob_result.gl_pathv[i]);
+            }
+        }
+        globfree(&glob_result);
+#else
+        (void) pattern;
+        (void) out;
+#endif
+    }
+
+    // Cross-platform serial port detection
     inline std::vector<std::string> getAvailablePorts() {
         std::vector<std::string> ports;
 
-    #ifdef _WIN32
-        // Windows Logic: Scan COM1 through COM20
-        char portName[20];
-        for (int i = 1; i <= 20; i++) {
-            std::sprintf(portName, "\\\\.\\COM%d", i);
-            HANDLE hSerial = CreateFile(portName, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-            if (hSerial != INVALID_HANDLE_VALUE) {
-                ports.push_back("COM" + std::to_string(i));
-                CloseHandle(hSerial);
+#ifdef _WIN32
+        // QueryDosDevice lists ports without opening them, so a port that is
+        // already in use still shows up (CreateFile would fail on it).
+        char target[512];
+        for (int i = 1; i <= 64; i++) {
+            std::string name = "COM" + std::to_string(i);
+            if (QueryDosDeviceA(name.c_str(), target, sizeof(target)) != 0) {
+                ports.push_back(name);
             }
         }
-    #else
-        // macOS Logic: Search for dial-out device files
-        glob_t glob_result;
-        // glob finds all files matching the pattern /dev/cu.*
-        if (glob("/dev/cu.*", GLOB_TILDE, NULL, &glob_result) == 0) {
-            for (unsigned int i = 0; i < glob_result.gl_pathc; ++i) {
-                ports.push_back(std::string(glob_result.gl_pathv[i]));
-            }
-            globfree(&glob_result);
-        }
-    #endif
+#else
+        globInto("/dev/cu.*", ports);       // macOS
+        globInto("/dev/ttyUSB*", ports);    // Linux USB-UART (CP210x, CH340, FTDI)
+        globInto("/dev/ttyACM*", ports);    // Linux USB CDC (ESP32-S3 native USB)
+        // Bluetooth entries on macOS are never the board
+        ports.erase(std::remove_if(ports.begin(), ports.end(), [](const std::string &p) {
+            return p.find("Bluetooth") != std::string::npos || p.find("debug-console") != std::string::npos;
+        }), ports.end());
+#endif
         return ports;
     }
 
-    // --- Your existing splitString, Endian helpers, and Structs ---
-    inline auto splitString(std::string in, char sep) {
+    inline auto splitString(const std::string &in, char sep) {
         std::vector<std::string> r;
         r.reserve(std::count(in.begin(), in.end(), sep) + 1);
         for (auto p = in.begin();; ++p) {
@@ -57,41 +72,15 @@ namespace Util {
         }
     }
 
-    inline uint16_t toLittleEndian16(uint16_t value) {
-        return ((value & 0xFF) << 8) | ((value & 0xFF00) >> 8);
+    // Seconds since the program started, on a monotonic clock.
+    inline double now() {
+        using clock = std::chrono::steady_clock;
+        static const clock::time_point start = clock::now();
+        return std::chrono::duration<double>(clock::now() - start).count();
     }
 
-    inline uint32_t toLittleEndian32(uint32_t value) {
-        return ((value & 0xFF) << 24) | ((value & 0xFF00) << 8) | ((value & 0xFF0000) >> 8) |
-               ((value & 0xFF000000) >> 24);
+    inline std::string toLower(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return s;
     }
-
-    // ... (ModifyPacket and ScrollingBuffer remain the same)
-    struct ScrollingBuffer {
-        int MaxSize;
-        int Offset;
-        ImVector<ImVec2> Data;
-
-        ScrollingBuffer(int max_size = 5000) {
-            MaxSize = max_size;
-            Offset = 0;
-            Data.reserve(MaxSize);
-        }
-
-        void AddPoint(float x, float y) {
-            if (Data.size() < MaxSize)
-                Data.push_back(ImVec2(x, y));
-            else {
-                Data[Offset] = ImVec2(x, y);
-                Offset = (Offset + 1) % MaxSize;
-            }
-        }
-
-        void Erase() {
-            if (Data.size() > 0) {
-                Data.shrink(0);
-                Offset = 0;
-            }
-        }
-    };
 }

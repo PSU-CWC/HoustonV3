@@ -1,41 +1,76 @@
 cmake_minimum_required(VERSION 3.16)
-project(HoustonV2)
+project(HoustonV3 C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)          # anonymous unions in Dashboard.h; MSVC needs /std:c11 for them
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(PCH_HEADER "${CMAKE_SOURCE_DIR}/src/pch.h")
 include(FetchContent)
+# Every dependency is a fixed archive with a checksum, so Windows, macOS and Linux
+# always build exactly the same library versions (and no git clone is needed).
+if (POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)   # extracted files get the extraction time (avoids stale rebuilds)
+endif ()
 
-add_executable(HoustonV2 src/main.cpp
-        src/producer/SerialProducer.h
+# ---------------------------------------------------------------------------
+# Compiler settings shared by Windows (MSVC) and macOS/Linux (clang/gcc)
+# ---------------------------------------------------------------------------
+if (MSVC)
+    add_compile_options(
+            /utf-8          # read sources as UTF-8 whatever the Windows code page
+            /MP             # build files in parallel
+            $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>   # report the real C++ standard
+    )
+endif ()
+if (WIN32)
+    add_compile_definitions(
+            _WIN32_WINNT=0x0A00        # Windows 10+, silences asio's warning in every file
+            NOMINMAX                   # keep windows.h from defining min()/max() macros
+            _CRT_SECURE_NO_WARNINGS    # getenv, localtime, strncpy are used on purpose
+    )
+endif ()
+
+add_executable(HoustonV3 src/main.cpp
         src/Setting.h
+        src/Util.h
+        src/Dispatcher.h
+        src/producer/DataProducer.h
+        src/producer/SerialProducer.h
+        src/telemetry/TelemetryStore.h
+        src/consumer/DataConsumer.h
+        src/consumer/TypedConsumer.h
+        src/consumer/AlertConsumer.h
+        src/consumer/TelemetryConsumer.h
+        src/consumer/LiveDataConsumer.h
         src/components/Component.h
         src/components/ControlPanel.cpp
         src/components/ControlPanel.h
         src/components/TelemetryPanel.cpp
         src/components/TelemetryPanel.h
-        src/Util.h
         src/components/AlertPanel.cpp
         src/components/AlertPanel.h
         src/components/LiveDataPanel.cpp
         src/components/LiveDataPanel.h
-        src/consumer/DataConsumer.h
-        src/Dispatcher.h
-        src/producer/DataProducer.h
-        src/dashboard/Dashboard.c
-        src/dashboard/COBS.c
-        src/consumer/TypedConsumer.h
-        src/consumer/AlertConsumer.h
-        src/consumer/TelemetryConsumer.h
-        src/consumer/LiveDataConsumer.h
+        src/components/MimicPanel.cpp
+        src/components/MimicPanel.h
+        src/components/SweepPanel.cpp
+        src/components/SweepPanel.h
+        # Protocol code shared with the ESP32 firmware
+        esp32/Dashboard.c
+        esp32/Dashboard.h
+        esp32/COBS.c
+        esp32/COBS.h
 )
-target_precompile_headers(HoustonV2 PRIVATE ${PCH_HEADER})
+target_precompile_headers(HoustonV3 PRIVATE ${PCH_HEADER})
 
 FetchContent_Declare(
         imgui
-        GIT_REPOSITORY https://github.com/ocornut/imgui.git
-        GIT_TAG docking  # <--- The Magic Word
+        # Docking branch, pinned to the commit Houston was tested with (v1.93.1-docking + 44).
+        # The old floating "docking" tag meant every machine could build a different ImGui.
+        URL https://github.com/ocornut/imgui/archive/c1e71618a602b32b56e00cd2924775acd0f4f512.tar.gz
+        URL_HASH SHA256=a50a745fe9fa2fccb32b622a5502a77660a96d162e558125a5b0546b37e5e366
 )
 
 # Creates ${imgui_SOURCE_DIR} variable and downloads the content into it
@@ -80,21 +115,19 @@ elseif (UNIX)
 endif ()
 FetchContent_Declare(
         glfw
-        GIT_REPOSITORY https://github.com/glfw/glfw.git
-        GIT_TAG 3.4
+        URL https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz
+        URL_HASH SHA256=c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01
 )
 FetchContent_MakeAvailable(glfw)
 
-# Compile Implot ourself instead of using FetchContent_MakeAvailable
+# implot has no CMakeLists.txt, so MakeAvailable only downloads it; we build it below.
 FetchContent_Declare(
         implot
-        GIT_REPOSITORY https://github.com/epezent/implot
-        GIT_TAG master
+        # pinned (was the floating "master" branch)
+        URL https://github.com/epezent/implot/archive/72de27832d1e6299bcc930ce01073d899d420392.tar.gz
+        URL_HASH SHA256=ab006ec1446f02140c271bce9615023aeb2b7b72efe6c83d8f15d774310af26c
 )
-FetchContent_GetProperties(implot)
-if (NOT implot_POPULATED)
-    FetchContent_Populate(implot)
-endif ()
+FetchContent_MakeAvailable(implot)
 add_library(implot STATIC
         ${implot_SOURCE_DIR}/implot.cpp
         ${implot_SOURCE_DIR}/implot_items.cpp
@@ -113,13 +146,10 @@ endif ()
 
 FetchContent_Declare(
         asio
-        GIT_REPOSITORY https://github.com/chriskohlhoff/asio
-        GIT_TAG asio-1-36-0
+        URL https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-36-0.tar.gz
+        URL_HASH SHA256=0310a76b27e1854f09f696b30de57dc490b5e1b17faed1eb8c9a2891f956e52b
 )
-FetchContent_GetProperties(asio)
-if (NOT asio_POPULATED)
-    FetchContent_Populate(asio)
-endif ()
+FetchContent_MakeAvailable(asio)   # header only: just downloads it
 add_library(asio INTERFACE)
 target_include_directories(asio INTERFACE ${asio_SOURCE_DIR}/asio/include)
 target_compile_definitions(asio INTERFACE ASIO_STANDALONE)
@@ -138,7 +168,30 @@ elseif(UNIX AND NOT APPLE)
     target_link_libraries(asio INTERFACE Threads::Threads)
     target_link_libraries(asio INTERFACE dl)
 endif()
-target_link_libraries(HoustonV2 PRIVATE imgui)
+target_link_libraries(HoustonV3 PRIVATE imgui)
 target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
-target_link_libraries(HoustonV2 PRIVATE implot)
-target_link_libraries(HoustonV2 PRIVATE asio)
+target_link_libraries(HoustonV3 PRIVATE implot)
+target_link_libraries(HoustonV3 PRIVATE asio)
+target_include_directories(HoustonV3 PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/esp32)
+
+# Visual Studio: make HoustonV3 the project that runs on F5, from the repo folder
+set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT HoustonV3)
+set_property(TARGET HoustonV3 PROPERTY VS_DEBUGGER_WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# ---------------------------------------------------------------------------
+# Tests (macOS/Linux): cmake -B build -DHOUSTON_TESTS=ON
+#   cmake --build build --target houston_tests && ./build/houston_tests
+# ---------------------------------------------------------------------------
+option(HOUSTON_TESTS "Build the end-to-end protocol and sweep tests" OFF)
+if (HOUSTON_TESTS AND NOT WIN32)
+    add_executable(houston_tests tests/houston_tests.cpp
+            src/components/LiveDataPanel.cpp
+            src/components/SweepPanel.cpp
+            esp32/Dashboard.c
+            esp32/COBS.c)
+    target_precompile_headers(houston_tests PRIVATE ${PCH_HEADER})
+    target_include_directories(houston_tests PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/esp32)
+    target_link_libraries(houston_tests PRIVATE imgui implot asio)
+    enable_testing()
+    add_test(NAME houston_tests COMMAND houston_tests)
+endif ()
