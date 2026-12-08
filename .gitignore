@@ -3,4 +3,4 @@ build/
 cmake-build-debug/
 cmake-build-release/
 vcpkg_installed/
-.vs/
+.vs/imgui.ini

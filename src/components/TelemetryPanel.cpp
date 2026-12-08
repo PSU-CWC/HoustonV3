@@ -1,121 +1,197 @@
 #include "TelemetryPanel.h"
-#include "../consumer/TelemetryConsumer.h"
-#include <chrono>
-#include <iostream>
+#include "../Setting.h"
+#include "../Util.h"
 #include <filesystem>
-#include <fstream>
+
 namespace fs = std::filesystem;
 
-void TelemetryPanel::start() {
-    telemetryMap.clear();
-    savingFile = false;
+namespace {
+    struct PlotRange {
+        const HistoryBuffer *buffer;
+        size_t first;
+    };
+
+    ImPlotPoint HistoryGetter(int idx, void *data) {
+        auto *r = static_cast<PlotRange *>(data);
+        size_t i = r->first + (size_t) idx;
+        return ImPlotPoint(r->buffer->x(i), r->buffer->y(i));
+    }
 }
 
-void TelemetryPanel::render() {
-    // 1. Process Incoming Data from the Queue
-    DataConsumer *consumer = dispatcher->getHandler(ID_Telemetry);
-    if (consumer) {
-        auto *queueData = dynamic_cast<TypedConsumer<std::tuple<std::string, std::string>> *>(consumer);
-        while (queueData && !queueData->isEmpty()) {
-            auto dataOpt = queueData->pop();
-            if (dataOpt.has_value()) {
-                auto [key, val] = dataOpt.value();
-                telemetryMap[key] = val; 
-            }
-        }
-    }
-
-    // 2. Background File Logging (Runs every frame while savingFile is true)
-    if (savingFile && file.is_open()) {
-        auto now = std::chrono::system_clock::now();
-        auto ms = std::chrono::time_point_cast<std::chrono::milliseconds>(now);
-        file << ms.time_since_epoch().count() << ",";
-
-        for (size_t i = 1; i < csvHeaders.size(); i++) {
-            const std::string& key = csvHeaders[i];
-            file << (telemetryMap.count(key) > 0 ? telemetryMap[key] : "0");
-            if (i < csvHeaders.size() - 1) file << ",";
-        }
-        file << "\n";
-    }
-
-    // 3. UI Rendering
-    ImGui::Begin("Telemetry");
-
-    // Table View
-    ImGui::Columns(2, "DataDisplay");
-    ImGui::Separator();
-    for (const auto &pair : telemetryMap) {
-        ImGui::Text("%s", pair.first.c_str());
-        ImGui::NextColumn();
-        ImGui::Text("%s", pair.second.c_str());
-        ImGui::NextColumn();
-        ImGui::Separator();
-    }
-    ImGui::Columns(1); 
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::InputText("Filename", csvFileBuffer, IM_ARRAYSIZE(csvFileBuffer));
-
-    if (savingFile) {
-        // --- UI for STOPPING ---
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f));
-        if (ImGui::Button("Stop Saving File")) {
-            savingFile = false;
-            file.close();
-        }
-        ImGui::PopStyleColor();
-        ImGui::TextColored(ImVec4(0, 1, 0, 1), "REC: %s", csvFileBuffer);
-    } else {
-        // --- UI for STARTING ---
-        if (ImGui::Button("Start Saving File")) {
-            std::string filename = csvFileBuffer;
-            if (filename.empty()) filename = "telemetry_data.csv";
-
-            fs::path p(filename);
-
-            // Force to Desktop if no path provided
-            if (!p.has_parent_path()) {
-                const char* homeDir = getenv("HOME");
-                if (homeDir) {
-                    p = fs::path(homeDir) / "Desktop" / p;
-                }
-            }
-
-            csvHeaders.clear();
-            csvHeaders.emplace_back("Time");
-
-            file.open(p.string(), std::ios::out); 
-            if (file.is_open()) {
-                // Write Header Row
-                file << "Time";
-                for (const auto &pair : telemetryMap) {
-                    csvHeaders.push_back(pair.first);
-                    file << "," << pair.first;
-                }
-                file << "\n";
-                savingFile = true;
-                
-                // Copy the resolved path back to the buffer so the user sees where it went
-                strncpy(csvFileBuffer, p.string().c_str(), IM_ARRAYSIZE(csvFileBuffer) - 1);
-            }
-        }
-    }
-
-    // This MUST be the last line of the function and MUST be outside any if/else
-    ImGui::End(); 
+void TelemetryPanel::start() {
+    view.clear();
+    prevCounts.clear();
+    lastRefresh = -1.0;
+    csvError.clear();
 }
 
 void TelemetryPanel::stop() {
-    if (savingFile) {
-        file.close();
-        savingFile = false;
-    }
-    telemetryMap.clear();
-    csvHeaders.clear();
+    // Keep the last values and plots visible after detaching, but close the file.
+    store->stopRecording();
 }
 
 TelemetryPanel::~TelemetryPanel() {
-    stop();
+    store->stopRecording();
+}
+
+void TelemetryPanel::render() {
+    // Refresh the table only at the chosen display rate.
+    double now = Util::now();
+    double period = 1.0 / std::max(0.5f, Setting::displayRateHz);
+    if (lastRefresh < 0.0 || now - lastRefresh >= period) {
+        view = store->snapshot(prevCounts, prevSnapshotTime);
+        lastRefresh = now;
+    }
+
+    if (ImGui::Begin("Telemetry")) {
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        ImGui::SliderFloat("Display rate", &Setting::displayRateHz, 1.0f, 60.0f, "%.0f Hz",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("How often this table and the Mimic refresh.\n"
+                              "Plots and the CSV file always get every sample.");
+        renderRecording();
+        ImGui::Separator();
+        renderTable();
+    }
+    ImGui::End();
+
+    if (ImGui::Begin("Digital Plots")) {
+        graphData();
+    }
+    ImGui::End();
+}
+
+void TelemetryPanel::renderTable() {
+    if (view.empty()) {
+        ImGui::TextDisabled("No telemetry yet.");
+        return;
+    }
+    ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                            ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("TelemetryTable", 3, flags)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("Rate", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableHeadersRow();
+        for (const auto &v: view) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(v.key.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(v.display.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%.0f Hz", v.rateHz);
+        }
+        ImGui::EndTable();
+    }
+}
+
+void TelemetryPanel::renderRecording() {
+    bool recording = store->isRecording();
+
+    ImGui::BeginDisabled(recording);
+    ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 6);
+    ImGui::InputText("CSV file", csvFileBuffer, IM_ARRAYSIZE(csvFileBuffer));
+    ImGui::EndDisabled();
+
+    if (recording) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f));
+        if (ImGui::Button("Stop Saving File")) {
+            store->stopRecording();
+        }
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0, 1, 0, 1), "REC %llu rows", (unsigned long long) store->recordedRows());
+        ImGui::SetItemTooltip("%s", store->recordingPath().c_str());
+        size_t missing = store->recordingMissingKeys();
+        if (missing > 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+                               "%zu new channel(s) not in this file; restart saving to include them", missing);
+        }
+    } else {
+        if (ImGui::Button("Start Saving File")) {
+            std::string filename = csvFileBuffer;
+            if (filename.empty()) filename = "telemetry_data.csv";
+            fs::path p(filename);
+            // Default to the Desktop when no folder is given
+            if (!p.has_parent_path()) {
+                const char *homeDir = getenv("HOME");
+#ifdef _WIN32
+                if (!homeDir) homeDir = getenv("USERPROFILE");
+#endif
+                if (homeDir) {
+                    fs::path desktop = fs::path(homeDir) / "Desktop";
+                    std::error_code ec;
+                    if (fs::is_directory(desktop, ec)) p = desktop / p;
+                }
+            }
+            if (p.extension().empty()) p += ".csv";
+            csvError.clear();
+            if (store->startRecording(p.string(), csvError)) {
+                std::snprintf(csvFileBuffer, sizeof(csvFileBuffer), "%s", p.string().c_str());
+            }
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Saves every sample at the full rate");
+        if (!csvError.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", csvError.c_str());
+        }
+    }
+}
+
+void TelemetryPanel::graphData() {
+    std::vector<std::string> keys = store->numericKeys();
+    if (keys.empty()) {
+        ImGui::TextDisabled("Plots appear once numeric telemetry arrives.");
+        return;
+    }
+
+    // Channel checkboxes, wrapped to the window width
+    float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    for (size_t i = 0; i < keys.size(); i++) {
+        ImGui::Checkbox(keys[i].c_str(), &showMap[keys[i]]);
+        if (i + 1 < keys.size()) {
+            float nextWidth = ImGui::CalcTextSize(keys[i + 1].c_str()).x + ImGui::GetFrameHeight() * 2.0f;
+            if (ImGui::GetItemRectMax().x + nextWidth < right) ImGui::SameLine();
+        }
+    }
+
+    if (ImGui::Checkbox("Pause", &paused) && paused) {
+        pausedAt = store->now();
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto-fit Y", &autoFitY);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::SliderFloat("##History", &history, 1.0f, 60.0f, "History %.1f s");
+
+    bool anyShown = false;
+    for (const auto &k: keys) anyShown |= showMap[k];
+    if (!anyShown) ImGui::TextDisabled("Tick channels above to plot them.");
+
+    double tNow = paused ? pausedAt : store->now();
+    ImPlotAxisFlags yFlags = autoFitY ? ImPlotAxisFlags_AutoFit : ImPlotAxisFlags_None;
+    if (ImPlot::BeginPlot("##Digital", ImVec2(-1, -1))) {
+        ImPlot::SetupAxes("Time (s)", "Value", ImPlotAxisFlags_None, yFlags);
+        ImPlot::SetupAxisLimits(ImAxis_X1, tNow - history, tNow, paused ? ImGuiCond_Once : ImGuiCond_Always);
+        if (!autoFitY) ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 100, ImGuiCond_Once);
+
+        double tMin = tNow - history - 1.0;
+        store->withChannels([&](std::map<std::string, TelemetryChannel> &channels) {
+            for (const auto &k: keys) {
+                if (!showMap[k]) continue;
+                auto it = channels.find(k);
+                if (it == channels.end()) continue;
+                const HistoryBuffer &buf = it->second.history;
+                if (buf.size() == 0) continue;
+                // Only hand ImPlot the points inside the visible window
+                PlotRange range{&buf, buf.lowerBound(tMin)};
+                if (range.first > 0) range.first--;
+                int count = (int) (buf.size() - range.first);
+                ImPlot::PlotLineG(k.c_str(), HistoryGetter, &range, count);
+            }
+        });
+        ImPlot::EndPlot();
+    }
 }
