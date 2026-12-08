@@ -24,6 +24,14 @@ if (MSVC)
             $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>   # report the real C++ standard
     )
 endif ()
+# Windows: link the C/C++ runtime statically so HoustonV3.exe runs on any Windows 10/11 PC
+# on its own: no Visual C++ Redistributable and no MinGW DLLs to ship next to it.
+# (Set before any target, GLFW included, is created.)
+if (MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+elseif (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")   # MinGW-w64
+    add_link_options(-static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
+endif ()
 if (WIN32)
     add_compile_definitions(
             _WIN32_WINNT=0x0A00        # Windows 10+, silences asio's warning in every file
@@ -64,6 +72,13 @@ add_executable(HoustonV3 src/main.cpp
         esp32/COBS.h
 )
 target_precompile_headers(HoustonV3 PRIVATE ${PCH_HEADER})
+if (WIN32)
+    # GUI app: no console window behind Houston. Keeps the standard main() entry point.
+    set_target_properties(HoustonV3 PROPERTIES WIN32_EXECUTABLE ON)
+    if (MSVC)
+        target_link_options(HoustonV3 PRIVATE /ENTRY:mainCRTStartup)
+    endif ()
+endif ()
 
 FetchContent_Declare(
         imgui

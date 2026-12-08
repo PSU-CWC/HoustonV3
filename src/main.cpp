@@ -3,6 +3,9 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#ifdef _WIN32
+#include <windows.h>    // MessageBoxA for startup errors
+#endif
 #include "GLFW/glfw3.h" // Will drag system OpenGL headers
 #include "imgui_internal.h" // DockBuilder API
 
@@ -30,8 +33,25 @@
 #pragma comment(lib, "legacy_stdio_definitions")
 #endif
 
+static std::string g_lastGlfwError;
+
 static void glfw_error_callback(int error, const char *description) {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
+    g_lastGlfwError = description ? description : "";
+}
+
+// The Windows build has no console, so a startup failure (typically no OpenGL 3.0 driver,
+// e.g. over Remote Desktop or in a VM without 3D acceleration) would otherwise exit silently.
+static int startupFailed(const char *what) {
+    std::string msg = std::string(what);
+    if (!g_lastGlfwError.empty()) msg += "\n\n" + g_lastGlfwError;
+    msg += "\n\nHouston needs a graphics driver with OpenGL 3.0 or newer. "
+           "Update the graphics driver, or run Houston on the PC itself rather than over Remote Desktop.";
+    fprintf(stderr, "%s\n", msg.c_str());
+#ifdef _WIN32
+    MessageBoxA(nullptr, msg.c_str(), "Houston could not start", MB_OK | MB_ICONERROR);
+#endif
+    return 1;
 }
 
 // Default arrangement of the panels:
@@ -109,7 +129,7 @@ int main(int, char **) {
 
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit())
-        return 1;
+        return startupFailed("Could not initialise the windowing system (GLFW).");
     // Decide GL+GLSL versions
 #if defined(IMGUI_IMPL_OPENGL_ES2)
     const char* glsl_version = "#version 100";
@@ -132,7 +152,7 @@ int main(int, char **) {
 
     GLFWwindow *window = glfwCreateWindow(1440, 860, "Houston", nullptr, nullptr);
     if (window == nullptr)
-        return 1;
+        return startupFailed("Could not open an OpenGL 3.0 window.");
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1); // Enable vsync
 
