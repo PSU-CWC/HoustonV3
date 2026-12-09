@@ -6,6 +6,7 @@
 #include <ctime>
 #include <cmath>
 #include <filesystem>
+#include <thread>
 #include <simpleble/Advanced.h>
 
 static const int kRates[] = {10, 20, 50, 100, 200};
@@ -312,6 +313,32 @@ void ImuPanel::startRecording(const std::string &csvPath) {
     for (auto &s: sensors) s->file.close();  // each sensor opens its file on its next notification
 }
 
+// Builds <Graph>/blade_imu/out/<name>_view.html from the merged CSV and opens it in the browser, off the UI thread.
+// Returns false when the viewer script or Python was not found at build time.
+static bool openBladeViewer(const std::string &merged) {
+    namespace fs = std::filesystem;
+    std::string py = BLADE_VIEWER_PYTHON;
+    fs::path script(BLADE_VIEWER_SCRIPT);
+    if (py.empty() || !fs::exists(script)) return false;
+    fs::path html = script.parent_path() / "out" / (fs::path(merged).stem().string() + "_view.html");
+    for (const std::string &s: {merged, py, script.string(), html.string()})
+        if (s.find_first_of("'\"") != std::string::npos) return false;  // would break the shell quoting below
+#ifdef _WIN32
+    auto q = [](const std::string &s) { return "\"" + s + "\""; };
+    std::string cmd = "\"" + q(py) + " " + q(script.string()) + " " + q(merged) + " && start \"\" " + q(html.string()) + "\"";
+#else
+    auto q = [](const std::string &s) { return "'" + s + "'"; };
+#ifdef __APPLE__
+    std::string open = "open ";
+#else
+    std::string open = "xdg-open ";
+#endif
+    std::string cmd = q(py) + " " + q(script.string()) + " " + q(merged) + " && " + open + q(html.string());
+#endif
+    std::thread([cmd] { std::system(cmd.c_str()); }).detach();
+    return true;
+}
+
 // Call after the telemetry CSV is closed: also writes <csv name>_merged.csv from it and the IMU files.
 void ImuPanel::stopRecording() {
     std::vector<std::pair<int, std::string>> imuFiles;  // slot, path
@@ -340,7 +367,8 @@ void ImuPanel::stopRecording() {
     std::string out = base + "_merged.csv";
     bool ok = !tables.empty() && writeMerged(tables, out);
     std::lock_guard<std::mutex> lock(mtx);
-    status = ok ? "Saved " + out : "Could not write " + out;
+    bool viewer = ok && openBladeViewer(out);
+    status = !ok ? "Could not write " + out : viewer ? "Saved " + out + ", opening it in the blade viewer" : "Saved " + out;
 }
 
 std::vector<std::pair<std::string, float>> ImuPanel::latestValues() {

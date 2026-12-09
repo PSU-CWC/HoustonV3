@@ -15,7 +15,7 @@ struct RunTable {
     std::vector<std::vector<std::string>> rows;
 };
 
-inline std::vector<std::string> splitCsv(const std::string &line) {
+inline std::vector<std::string> splitRunCsv(const std::string &line) {
     std::vector<std::string> out;
     std::stringstream ss(line);
     std::string cell;
@@ -24,24 +24,24 @@ inline std::vector<std::string> splitCsv(const std::string &line) {
     return out;
 }
 
-// Reads a Houston telemetry CSV (time column "Time") or an IMU CSV (time column "UnixMs"); both hold Unix ms.
+// Reads a Houston telemetry CSV (time column "host_time_ms", or "Time" before the TelemetryStore) or an IMU CSV (time column "UnixMs"); both hold Unix ms.
 // Returns false if the file is missing or has no time column.
 inline bool readRunTable(const std::string &path, const std::string &prefix, RunTable &t) {
     std::ifstream in(path);
     std::string line;
     if (!in || !std::getline(in, line)) return false;
-    auto head = splitCsv(line);
+    auto head = splitRunCsv(line);
     int timeCol = -1;
     std::vector<int> keep;
     for (int i = 0; i < (int) head.size(); i++) {
-        if (head[i] == "Time" || head[i] == "UnixMs") timeCol = i;
+        if (head[i] == "Time" || head[i] == "UnixMs" || head[i] == "host_time_ms") timeCol = i;
         else if (head[i] != "time" && head[i] != "DeviceName") keep.push_back(i);  // the IMU's local clock text and name
     }
     if (timeCol < 0) return false;
     t.prefix = prefix;
     for (int i: keep) t.names.push_back(prefix + head[i]);
     while (std::getline(in, line)) {
-        auto cells = splitCsv(line);
+        auto cells = splitRunCsv(line);
         if ((int) cells.size() <= timeCol) continue;  // a row cut short when the app was closed mid-write
         t.time.push_back(std::atof(cells[timeCol].c_str()));
         std::vector<std::string> row;

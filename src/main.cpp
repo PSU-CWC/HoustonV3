@@ -1,18 +1,25 @@
-
-
 #include "pch.h"
-#include "imgui_internal.h"  // DockBuilder, for the default layout
 
 #include <string>
+#include <csignal>
+#include <algorithm>
+#include <cmath>
+#ifdef _WIN32
+#include <windows.h>    // MessageBoxA for startup errors
+#endif
 #include "GLFW/glfw3.h" // Will drag system OpenGL headers
+#include "imgui_internal.h" // DockBuilder API
 
+#include "Setting.h"
 #include "components/Component.h"
 #include "components/ControlPanel.h"
 #include "components/TelemetryPanel.h"
 #include "components/AlertPanel.h"
 #include "components/LiveDataPanel.h"
+#include "components/MimicPanel.h"
+#include "components/SweepPanel.h"
 #include "components/ImuPanel.h"
-#include "dashboard/Dashboard.h"
+#include "telemetry/TelemetryStore.h"
 #include "consumer/TelemetryConsumer.h"
 #include "consumer/AlertConsumer.h"
 #include "consumer/LiveDataConsumer.h"
@@ -22,51 +29,84 @@
 #include <GLES2/gl2.h>
 #endif
 
-
-#include <csignal>
-#include <iostream>
-
 // [Win32] Our example includes a copy of glfw3.lib pre-compiled with VS2010 to maximize ease of testing and compatibility with old VS compilers.
 // To link with VS2010-era libraries, VS2015+ requires linking with legacy_stdio_definitions.lib, which we do using this pragma.
-// Your own project should not be affected, as you are likely to link with a newer binary of GLFW that is adequate for your version of Visual Studio.
 #if defined(_MSC_VER) && (_MSC_VER >= 1900) && !defined(IMGUI_DISABLE_WIN32_FUNCTIONS)
 #pragma comment(lib, "legacy_stdio_definitions")
 #endif
 
-// This example can also compile and run with Emscripten! See 'Makefile.emscripten' for details.
-#ifdef __EMSCRIPTEN__
-#include "../libs/emscripten/emscripten_mainloop_stub.h"
-#endif
+static std::string g_lastGlfwError;
 
 static void glfw_error_callback(int error, const char *description) {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
+    g_lastGlfwError = description ? description : "";
 }
 
+// The Windows build has no console, so a startup failure (typically no OpenGL 3.0 driver,
+// e.g. over Remote Desktop or in a VM without 3D acceleration) would otherwise exit silently.
+static int startupFailed(const char *what) {
+    std::string msg = std::string(what);
+    if (!g_lastGlfwError.empty()) msg += "\n\n" + g_lastGlfwError;
+    msg += "\n\nHouston needs a graphics driver with OpenGL 3.0 or newer. "
+           "Update the graphics driver, or run Houston on the PC itself rather than over Remote Desktop.";
+    fprintf(stderr, "%s\n", msg.c_str());
+#ifdef _WIN32
+    MessageBoxA(nullptr, msg.c_str(), "Houston could not start", MB_OK | MB_ICONERROR);
+#endif
+    return 1;
+}
 
-std::vector<Component *> components = std::vector<Component *>();
+// Default arrangement of the panels:
+//   +---------------+-------------------------+----------------+
+//   | Control Panel |                         |  Turbine Mimic |
+//   |---------------|      Digital Plots      |                |
+//   |               |                         |----------------|
+//   |  Live Data /  |-------------------------|     Alerts     |
+//   |  Sweep (tabs) |                         |                |
+//   |               |        Telemetry        |                |
+//   +---------------+-------------------------+----------------+
+static void buildDefaultLayout(ImGuiID dockspaceId, ImVec2 size) {
+    ImGui::DockBuilderRemoveNode(dockspaceId);
+    ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockspaceId, size);
 
+    ImGuiID center = dockspaceId;
+    ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.24f, nullptr, &center);
+    ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.38f, nullptr, &center);
+    ImGuiID leftTop = ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.40f, nullptr, &left);
+    ImGuiID rightTop = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.62f, nullptr, &right);
+    ImGuiID centerBottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.42f, nullptr, &center);
 
-// Default window placement:
-//  Control Panel | Digital Plots               | Telemetry
-//  Live Data     |-----------------------------| IMU (Bluetooth)
-//                | Alerts                      |
-static void buildDefaultLayout(ImGuiID dockspace, ImVec2 size) {
-    ImGui::DockBuilderRemoveNode(dockspace);
-    ImGui::DockBuilderAddNode(dockspace, ImGuiDockNodeFlags_DockSpace);
-    ImGui::DockBuilderSetNodeSize(dockspace, size);
-    ImGuiID center = dockspace;
-    ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.22f, nullptr, &center);
-    ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.30f, nullptr, &center);
-    ImGuiID leftBottom = ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.50f, nullptr, &left);
-    ImGuiID rightBottom = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.55f, nullptr, &right);
-    ImGuiID centerBottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.25f, nullptr, &center);
-    ImGui::DockBuilderDockWindow("Control Panel", left);
-    ImGui::DockBuilderDockWindow("Live Data", leftBottom);
+    ImGui::DockBuilderDockWindow("Control Panel", leftTop);
+    ImGui::DockBuilderDockWindow("Live Data", left);
+    ImGui::DockBuilderDockWindow("Sweep", left);   // tab next to Live Data
     ImGui::DockBuilderDockWindow("Digital Plots", center);
-    ImGui::DockBuilderDockWindow("Alerts", centerBottom);
-    ImGui::DockBuilderDockWindow("Telemetry", right);
-    ImGui::DockBuilderDockWindow("IMU (Bluetooth)", rightBottom);
-    ImGui::DockBuilderFinish(dockspace);
+    ImGui::DockBuilderDockWindow("Telemetry", centerBottom);
+    ImGui::DockBuilderDockWindow("Turbine Mimic", rightTop);
+    ImGui::DockBuilderDockWindow("Alerts", right);
+    ImGui::DockBuilderDockWindow("IMU (Bluetooth)", right);   // tab next to Alerts
+    ImGui::DockBuilderFinish(dockspaceId);
+}
+
+// Scale text (and padding) with the window size, relative to a 1280x720 window,
+// times the user's own multiplier from the Control Panel.
+static void updateUiScale(GLFWwindow *window, const ImGuiStyle &baseStyle) {
+    int w = 0, h = 0;
+    glfwGetWindowSize(window, &w, &h);
+    if (w <= 0 || h <= 0) return;   // minimised
+    float autoScale = std::min((float) w / 1280.0f, (float) h / 720.0f);
+    autoScale = std::clamp(autoScale, 0.7f, 3.0f);
+    Setting::uiScaleAuto = autoScale;
+
+    float scale = autoScale * Setting::uiScaleUser;
+    static float applied = 0.0f;
+    if (std::fabs(scale - applied) < 0.01f) return;
+    applied = scale;
+
+    ImGuiStyle &style = ImGui::GetStyle();
+    style = baseStyle;
+    style.ScaleAllSizes(scale);
+    style.FontScaleMain = scale;
 }
 
 // Ctrl+C in Terminal ends the main loop like closing the window, so cleanup still releases the IMU sensors
@@ -75,28 +115,36 @@ static volatile std::sig_atomic_t quitRequested = 0;
 int main(int, char **) {
     std::signal(SIGINT, [](int) { quitRequested = 1; });
     std::signal(SIGTERM, [](int) { quitRequested = 1; });
-    Dispatcher dispatcher;
+    TelemetryStore telemetryStore;
+    std::vector<Component *> components;
 
+    Dispatcher dispatcher;
+    auto *telemetryConsumer = new TelemetryConsumer(&telemetryStore);
     dispatcher.registerHandler(ID_Alert, new AlertConsumer());
-    dispatcher.registerHandler(ID_Telemetry, new TelemetryConsumer());
+    dispatcher.registerHandler(ID_Telemetry, telemetryConsumer);         // v2 firmware
+    dispatcher.registerHandler(ID_Telemetry_Batch, telemetryConsumer);   // v3 firmware
     dispatcher.registerHandler(ID_Response_LiveData, new LiveDataConsumer());
-    components.push_back(new ControlPanel("Control Panel", &dispatcher, &components));
+
+    // ControlPanel goes first: it pumps the serial port each frame.
+    auto *controlPanel = new ControlPanel("Control Panel", &dispatcher, &components, &telemetryStore);
+    components.push_back(controlPanel);
     auto *imuPanel = new ImuPanel("IMU", &dispatcher);
-    auto *telemetryPanel = new TelemetryPanel("Telemetry Panel", &dispatcher);
+    auto *telemetryPanel = new TelemetryPanel("Telemetry Panel", &dispatcher, &telemetryStore);
     telemetryPanel->imu = imuPanel;
     components.push_back(telemetryPanel);
     components.push_back(new AlertPanel("Alert Panel", &dispatcher));
     auto *liveDataPanel = new LiveDataPanel("Live Data", &dispatcher);
     telemetryPanel->liveData = liveDataPanel;
     components.push_back(liveDataPanel);
-    components.push_back(imuPanel);
+    components.push_back(new SweepPanel("Sweep", &dispatcher, liveDataPanel, &telemetryStore));
+    components.push_back(new MimicPanel("Turbine Mimic", &dispatcher, &telemetryStore));
+    components.push_back(imuPanel);   // deleted at quit with the rest, which releases the sensors
 
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit())
-        return 1;
+        return startupFailed("Could not initialise the windowing system (GLFW).");
     // Decide GL+GLSL versions
 #if defined(IMGUI_IMPL_OPENGL_ES2)
-    // GL ES 2.0 + GLSL 100
     const char* glsl_version = "#version 100";
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
@@ -113,164 +161,111 @@ int main(int, char **) {
     const char *glsl_version = "#version 130";
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-    //glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);  // 3.2+ only
-    //glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);            // 3.0+ only
 #endif
 
-    // Create window with graphics context
-    GLFWwindow *window = glfwCreateWindow(1280, 720, "Houston", nullptr, nullptr);
+    GLFWwindow *window = glfwCreateWindow(1440, 860, "Houston", nullptr, nullptr);
     if (window == nullptr)
-        return 1;
+        return startupFailed("Could not open an OpenGL 3.0 window.");
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1); // Enable vsync
 
-    // Setup Dear ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImPlot::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
-    (void) io;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;     // Enable Keyboard Controls
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;         // Enable Docking
-    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;       // Enable Multi-Viewport / Platform Windows
-    //io.ConfigViewportsNoAutoMerge = true;
-    //io.ConfigViewportsNoTaskBarIcon = true;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
 
-    // Setup Dear ImGui style
     ImGui::StyleColorsDark();
-    //ImGui::StyleColorsLight();
-
-    // When viewports are enabled we tweak WindowRounding/WindowBg so platform windows can look identical to regular ones.
     ImGuiStyle &style = ImGui::GetStyle();
     if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
         style.WindowRounding = 0.0f;
         style.Colors[ImGuiCol_WindowBg].w = 1.0f;
     }
+    style.FontSizeBase = 15.0f;
+    const ImGuiStyle baseStyle = style;
 
-    // Setup Platform/Renderer backends
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(glsl_version);
 
-    // Load Fonts
-    // - If no fonts are loaded, dear imgui will use the default font. You can also load multiple fonts and use ImGui::PushFont()/PopFont() to select them.
-    // - AddFontFromFileTTF() will return the ImFont* so you can store it if you need to select the font among multiple.
-    // - If the file cannot be loaded, the function will return a nullptr. Please handle those errors in your application (e.g. use an assertion, or display an error and quit).
-    // - The fonts will be rasterized at a given size (w/ oversampling) and stored into a texture when calling ImFontAtlas::Build()/GetTexDataAsXXXX(), which ImGui_ImplXXXX_NewFrame below will call.
-    // - Use '#define IMGUI_ENABLE_FREETYPE' in your imconfig file to use Freetype for higher quality font rendering.
-    // - Read 'docs/FONTS.md' for more instructions and details.
-    // - Remember that in C/C++ if you want to include a backslash \ in a string literal you need to write a double backslash \\ !
-    // - Our Emscripten build process allows embedding fonts to be accessible at runtime from the "fonts/" folder. See Makefile.emscripten for details.
-    //io.Fonts->AddFontDefault();
-    //io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\segoeui.ttf", 18.0f);
-    //io.Fonts->AddFontFromFileTTF("../../misc/fonts/DroidSans.ttf", 16.0f);
-    //io.Fonts->AddFontFromFileTTF("../../misc/fonts/Roboto-Medium.ttf", 16.0f);
-    //io.Fonts->AddFontFromFileTTF("../../misc/fonts/Cousine-Regular.ttf", 15.0f);
-    //ImFont* font = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\ArialUni.ttf", 18.0f, nullptr, io.Fonts->GetGlyphRangesJapanese());
-    //IM_ASSERT(font != nullptr);
+    // Scalable embedded font: stays sharp at any text size.
+    io.Fonts->AddFontDefaultVector();
 
-    // Our state
-    bool show_demo_window = true;
-    bool show_another_window = false;
+    ImVec4 clear_color = ImVec4(0.10f, 0.11f, 0.13f, 1.00f);
+    bool layoutChecked = false;
 
-
-    ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
-    //ioe.run();
-
-    // Main loop
-#ifdef __EMSCRIPTEN__
-    // For an Emscripten build we are disabling file-system access, so let's not attempt to do a fopen() of the imgui.ini file.
-    // You may manually call LoadIniSettingsFromMemory() to load settings from your own storage.
-    io.IniFilename = nullptr;
-    EMSCRIPTEN_MAINLOOP_BEGIN
-#else
-    while (!glfwWindowShouldClose(window) && !quitRequested)
-#endif
-    {
-        // Poll and handle events (inputs, window resize, etc.)
-        // You can read the io.WantCaptureMouse, io.WantCaptureKeyboard flags to tell if dear imgui wants to use your inputs.
-        // - When io.WantCaptureMouse is true, do not dispatch mouse input data to your main application, or clear/overwrite your copy of the mouse data.
-        // - When io.WantCaptureKeyboard is true, do not dispatch keyboard input data to your main application, or clear/overwrite your copy of the keyboard data.
-        // Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
-//        if (Setting::isEnable) {
-//            reader.readAndPrintLines();
-//        }
+    while (!glfwWindowShouldClose(window) && !quitRequested) {
         glfwPollEvents();
+        if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0) {
+            // Minimised: the serial thread keeps logging; keep sweeps running and packets flowing.
+            for (auto component: components) component->tick();
+            controlPanel->pump();
+            ImGui_ImplGlfw_Sleep(10);
+            continue;
+        }
 
-        // Start the Dear ImGui frame
+        for (auto component: components) component->tick();
+        updateUiScale(window, baseStyle);
+
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        static bool resetLayout = false;
-        static bool opt_fullscreen = true;
-        static bool opt_padding = false;
-        static ImGuiDockNodeFlags dockspace_flags = ImGuiDockNodeFlags_None;
-
-        // We are using the ImGuiWindowFlags_NoDocking flag to make the parent window not dockable into,
-        // because it would be confusing to have two docking targets within each others.
-        ImGuiWindowFlags window_flags = ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoDocking;
-        if (opt_fullscreen) {
-            const ImGuiViewport *viewport = ImGui::GetMainViewport();
-            ImGui::SetNextWindowPos(viewport->WorkPos);
-            ImGui::SetNextWindowSize(viewport->WorkSize);
-            ImGui::SetNextWindowViewport(viewport->ID);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-            window_flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
-                            ImGuiWindowFlags_NoMove;
-            window_flags |= ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
-        } else {
-            dockspace_flags &= ~ImGuiDockNodeFlags_PassthruCentralNode;
-        }
-
-        // When using ImGuiDockNodeFlags_PassthruCentralNode, DockSpace() will render our background
-        // and handle the pass-thru hole, so we ask Begin() to not render a background.
-        if (dockspace_flags & ImGuiDockNodeFlags_PassthruCentralNode)
-            window_flags |= ImGuiWindowFlags_NoBackground;
-
-        // Important: note that we proceed even if Begin() returns false (aka window is collapsed).
-        // This is because we want to keep our DockSpace() active. If a DockSpace() is inactive,
-        // all active windows docked into it will lose their parent and become undocked.
-        // We cannot preserve the docking relationship between an active window and an inactive docking, otherwise
-        // any change of dockspace/settings would lead to windows being stuck in limbo and never being visible.
-        if (!opt_padding)
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        // Full-window dockspace host
+        const ImGuiViewport *viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(viewport->WorkPos);
+        ImGui::SetNextWindowSize(viewport->WorkSize);
+        ImGui::SetNextWindowViewport(viewport->ID);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGuiWindowFlags window_flags = ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoDocking |
+                                        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                                        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
         ImGui::Begin("DockSpace Demo", nullptr, window_flags);
+        ImGui::PopStyleVar(3);
+
         if (ImGui::BeginMenuBar()) {
             if (ImGui::BeginMenu("View")) {
-                if (ImGui::MenuItem("Reset Layout")) resetLayout = true;
+                if (ImGui::MenuItem("Reset Layout")) Setting::resetLayout = true;
+                if (ImGui::MenuItem("Larger Text", "Ctrl +"))
+                    Setting::uiScaleUser = std::min(2.5f, Setting::uiScaleUser + 0.1f);
+                if (ImGui::MenuItem("Smaller Text", "Ctrl -"))
+                    Setting::uiScaleUser = std::max(0.5f, Setting::uiScaleUser - 0.1f);
+                if (ImGui::MenuItem("Default Text Size", "Ctrl 0")) Setting::uiScaleUser = 1.0f;
                 ImGui::EndMenu();
             }
             ImGui::EndMenuBar();
         }
-        if (!opt_padding)
-            ImGui::PopStyleVar();
-
-        if (opt_fullscreen)
-            ImGui::PopStyleVar(2);
-
-        // Submit the DockSpace
-        ImGuiIO &io = ImGui::GetIO();
-        if (io.ConfigFlags & ImGuiConfigFlags_DockingEnable) {
-            ImGuiID dockspace_id = ImGui::GetID("MyDockSpace");
-            // No saved layout (first run, or imgui.ini deleted) or Reset Layout pressed: build the default one
-            if (resetLayout || ImGui::DockBuilderGetNode(dockspace_id) == nullptr) {
-                resetLayout = false;
-                buildDefaultLayout(dockspace_id, ImGui::GetMainViewport()->WorkSize);
-            }
-            ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
+        if (io.KeyCtrl || io.KeySuper) {
+            if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd))
+                Setting::uiScaleUser = std::min(2.5f, Setting::uiScaleUser + 0.1f);
+            if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract))
+                Setting::uiScaleUser = std::max(0.5f, Setting::uiScaleUser - 0.1f);
+            if (ImGui::IsKeyPressed(ImGuiKey_0)) Setting::uiScaleUser = 1.0f;
         }
 
+        ImGuiID dockspace_id = ImGui::GetID("MyDockSpace");
+        if (!layoutChecked) {
+            // First frame: use the default layout unless imgui.ini already has one.
+            layoutChecked = true;
+            ImGuiDockNode *node = ImGui::DockBuilderGetNode(dockspace_id);
+            if (node == nullptr || node->IsLeafNode()) Setting::resetLayout = true;
+        }
+        if (Setting::resetLayout) {
+            Setting::resetLayout = false;
+            buildDefaultLayout(dockspace_id, viewport->WorkSize);
+        }
+        ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None);
 
         for (auto component: components) {
             component->render();
         }
-        //end docking
         ImGui::End();
 
-
-        // Rendering
         ImGui::Render();
         int display_w, display_h;
         glfwGetFramebufferSize(window, &display_w, &display_h);
@@ -280,9 +275,6 @@ int main(int, char **) {
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
-        // Update and Render additional Platform Windows
-        // (Platform functions may change the current OpenGL context, so we save/restore it to make it easier to paste this code elsewhere.
-        //  For this specific demo app we could also call glfwMakeContextCurrent(window) directly)
         if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
             GLFWwindow *backup_current_context = glfwGetCurrentContext();
             ImGui::UpdatePlatformWindows();
@@ -292,20 +284,20 @@ int main(int, char **) {
 
         glfwSwapBuffers(window);
     }
-#ifdef __EMSCRIPTEN__
-    EMSCRIPTEN_MAINLOOP_END;
-#endif
-    // Cleanup
-    delete imuPanel;  // releases the sensors, so macOS does not keep holding them after Houston quits
+
+    // Stop the serial thread before anything it writes into is destroyed.
+    for (auto component: components) {
+        delete component;
+    }
+    components.clear();
+
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
     ImPlot::DestroyContext();
+    ImGui::DestroyContext();
 
     glfwDestroyWindow(window);
     glfwTerminate();
 
     return 0;
 }
-
-

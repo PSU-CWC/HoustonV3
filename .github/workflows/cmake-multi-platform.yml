@@ -1,10 +1,11 @@
-name: Build HoustonV2
+name: Build HoustonV3
 
 on:
   push:
     branches: [ "main", "feat-**" ]
   pull_request:
     branches: [ "main", "dev" ]
+  workflow_dispatch:   # "Run workflow" button on the Actions tab, for any branch
 
 jobs:
   build:
@@ -35,7 +36,11 @@ jobs:
       #    We remove the vcpkg toolchain file because you use FetchContent.
       # ----------------------------------------------------------------
       - name: Configure CMake
-        run: cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+        shell: bash
+        run: |
+          # The end-to-end tests use a POSIX pseudo-terminal, so only on macOS/Linux
+          TESTS=ON; [ "$RUNNER_OS" = "Windows" ] && TESTS=OFF
+          cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DHOUSTON_TESTS=$TESTS
 
       # ----------------------------------------------------------------
       # 3. Build
@@ -43,6 +48,10 @@ jobs:
       # ----------------------------------------------------------------
       - name: Build
         run: cmake --build build --config ${{ matrix.build_type }}
+
+      - name: Test (macOS/Linux)
+        if: runner.os != 'Windows'
+        run: ./build/houston_tests
 
       # ----------------------------------------------------------------
       # 4. Upload Artifacts
@@ -52,12 +61,12 @@ jobs:
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: HoustonV2-Windows
-          path: build/Release/HoustonV2.exe
+          name: HoustonV3-Windows
+          path: build/Release/HoustonV3.exe
 
       - name: Upload Artifact (Linux/macOS)
         if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: HoustonV2-${{ runner.os }}
-          path: build/HoustonV2
+          name: HoustonV3-${{ runner.os }}
+          path: build/HoustonV3
