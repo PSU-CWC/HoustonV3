@@ -353,7 +353,13 @@ void ImuPanel::stopRecording() {
         base = recordBase;
         recordBase.clear();
     }
-    if (imuFiles.empty()) return;
+    if (imuFiles.empty()) {   // no IMU this run: the viewer shows the telemetry alone
+        if (csv.empty()) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        status = openBladeViewer(csv) ? "No IMU data recorded: opening " + csv + " in the viewer (telemetry only)"
+                                      : "No IMU data recorded, and the blade viewer was not found";
+        return;
+    }
     std::sort(imuFiles.begin(), imuFiles.end());
 
     // shortcut: runs on the UI thread, ~1 s pause per 10 min of 3 sensors; move to a thread if that gets annoying
