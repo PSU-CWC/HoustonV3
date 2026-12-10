@@ -1,6 +1,8 @@
 #include "TelemetryPanel.h"
 #include "../Setting.h"
 #include "../Util.h"
+#include "ImuPanel.h"
+#include "LiveDataPanel.h"
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -27,7 +29,13 @@ void TelemetryPanel::start() {
 
 void TelemetryPanel::stop() {
     // Keep the last values and plots visible after detaching, but close the file.
+    stopRecording();
+}
+
+void TelemetryPanel::stopRecording() {
+    bool was = store->isRecording();
     store->stopRecording();
+    if (was && imu) imu->stopRecording();  // after the CSV is closed: writes <csv>_merged.csv
 }
 
 TelemetryPanel::~TelemetryPanel() {
@@ -36,6 +44,16 @@ TelemetryPanel::~TelemetryPanel() {
 
 void TelemetryPanel::render() {
     // Refresh the table only at the chosen display rate.
+    if (liveData) {
+        std::map<std::string, double> live;
+        for (const auto &[id, v]: liveData->variables()) {
+            if (!v.isNumeric() && v.meta.valueType != TYPE_BOOL) continue;
+            std::string label(v.meta.label, strnlen(v.meta.label, sizeof(v.meta.label)));
+            live[label] = v.meta.valueType == TYPE_FLOAT ? v.deviceF : v.meta.valueType == TYPE_BOOL ? v.deviceB : v.deviceI;
+        }
+        store->setLiveValues(live);
+    }
+
     double now = Util::now();
     double period = 1.0 / std::max(0.5f, Setting::displayRateHz);
     if (lastRefresh < 0.0 || now - lastRefresh >= period) {
@@ -98,7 +116,7 @@ void TelemetryPanel::renderRecording() {
     if (recording) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.1f, 1.0f));
         if (ImGui::Button("Stop Saving File")) {
-            store->stopRecording();
+            stopRecording();
         }
         ImGui::PopStyleColor();
         ImGui::SameLine();
@@ -130,6 +148,7 @@ void TelemetryPanel::renderRecording() {
             csvError.clear();
             if (store->startRecording(p.string(), csvError)) {
                 std::snprintf(csvFileBuffer, sizeof(csvFileBuffer), "%s", p.string().c_str());
+                if (imu) imu->startRecording(p.string());
             }
         }
         ImGui::SameLine();
@@ -142,6 +161,11 @@ void TelemetryPanel::renderRecording() {
 
 void TelemetryPanel::graphData() {
     std::vector<std::string> keys = store->numericKeys();
+    // shortcut: plots the latest IMU sample once per GUI frame, the IMU files keep all 200 Hz
+    if (imu && !paused) {
+        for (const auto &[name, value]: imu->latestValues()) imuHistory[name].add(store->now(), value);
+    }
+    for (const auto &kv: imuHistory) keys.push_back(kv.first);
     if (keys.empty()) {
         ImGui::TextDisabled("Plots appear once numeric telemetry arrives.");
         return;
@@ -182,8 +206,9 @@ void TelemetryPanel::graphData() {
             for (const auto &k: keys) {
                 if (!showMap[k]) continue;
                 auto it = channels.find(k);
-                if (it == channels.end()) continue;
-                const HistoryBuffer &buf = it->second.history;
+                auto imuIt = imuHistory.find(k);
+                if (it == channels.end() && imuIt == imuHistory.end()) continue;
+                const HistoryBuffer &buf = it != channels.end() ? it->second.history : imuIt->second;
                 if (buf.size() == 0) continue;
                 // Only hand ImPlot the points inside the visible window
                 PlotRange range{&buf, buf.lowerBound(tMin)};

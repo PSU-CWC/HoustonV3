@@ -188,6 +188,13 @@ public:
         std::fill(sweepValues.begin(), sweepValues.end(), NAN);
     }
 
+    // Live Data values the ESP holds (e.g. the wind speed typed in), written as "Live <label>" columns.
+    // Set by the UI thread every frame; the columns are fixed when the header is written.
+    void setLiveValues(const std::map<std::string, double> &values) {
+        std::lock_guard<std::mutex> lock(mutex);
+        liveValues = values;
+    }
+
     void stopRecording() {
         std::lock_guard<std::mutex> lock(mutex);
         if (csv.is_open()) {
@@ -323,6 +330,8 @@ private:
     int64_t sweepPoint = -1;
     std::vector<std::string> sweepNames;
     std::vector<double> sweepValues;
+    std::map<std::string, double> liveValues;
+    std::vector<std::string> csvLiveNames;
     size_t csvMissingKeys = 0;
     double lastFlush = 0.0;
 
@@ -390,6 +399,12 @@ private:
         for (auto &k: csvSweepNames) {
             csv << ",\"sweep " << k << "\"";
         }
+        csvLiveNames.clear();
+        for (auto &kv: liveValues) {
+            csvLiveNames.push_back(kv.first);
+            std::string name = "Live " + kv.first;
+            csv << "," << (name.find(',') != std::string::npos ? "\"" + name + "\"" : name);
+        }
         csv << "\n";
         csvHeaderWritten = true;
     }
@@ -430,6 +445,15 @@ private:
                 if (sameSweep && sweepPoint >= 0 && i < sweepValues.size() && !std::isnan(sweepValues[i])) {
                     char v[32];
                     std::snprintf(v, sizeof(v), "%.7g", sweepValues[i]);
+                    csv << v;
+                }
+            }
+            for (auto &k: csvLiveNames) {
+                csv << ",";
+                auto it = liveValues.find(k);
+                if (it != liveValues.end()) {
+                    char v[32];
+                    std::snprintf(v, sizeof(v), "%.7g", it->second);
                     csv << v;
                 }
             }

@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "pch.h"
+#include "components/RunMerge.h"
 #include "producer/SerialProducer.h"
 #include "consumer/TelemetryConsumer.h"
 #include "consumer/AlertConsumer.h"
@@ -104,12 +105,46 @@ static void testAxisValues() {
     CHECK(SweepPanel::axisValues(a, false).empty());
 }
 
+// Telemetry CSV with "Live <label>" columns, merged onto an IMU timeline like ImuPanel::stopRecording does
+static void testLiveColumnsAndMerge(const std::filesystem::path &dir) {
+    std::string csv = (dir / "run.csv").string(), imu = (dir / "run_imu1.csv").string();
+    TelemetryStore store;
+    std::string err;
+    store.setLiveValues({{"Wind Speed", 9}});
+    store.ingest({{"RPM", TYPE_FLOAT, 1500.0, ""}}, 0, true);
+    CHECK(store.startRecording(csv, err));
+    store.ingest({{"RPM", TYPE_FLOAT, 1600.0, ""}}, 0, true);
+    store.stopRecording();
+    std::ifstream in(csv);
+    std::string head, row;
+    std::getline(in, head);
+    std::getline(in, row);
+    CHECK(head.find(",Live Wind Speed") != std::string::npos);
+    CHECK(row.size() > 2 && row.substr(row.size() - 2) == ",9");
+
+    RunTable t;
+    CHECK(readRunTable(csv, "", t) && t.time.size() == 1);
+    double ms = t.time[0];
+    std::ofstream(imu) << "UnixMs,AsX(°/s)\n" << std::fixed << ms - 5 << ",1\n" << ms + 5 << ",2\n";
+    RunTable a;
+    CHECK(readRunTable(imu, "imu1_", a));
+    std::string merged = (dir / "run_merged.csv").string();
+    CHECK(writeMerged({a, t}, merged));
+    std::ifstream m(merged);
+    std::string h, r1, r2;
+    std::getline(m, h); std::getline(m, r1); std::getline(m, r2);
+    CHECK(h.find("imu1_AsX(°/s)") != std::string::npos && h.find("Live Wind Speed") != std::string::npos);
+    CHECK(r1.substr(r1.size() - 1) == ",");                // before the first telemetry row: empty
+    CHECK(r2.find(",1600,") != std::string::npos && r2.substr(r2.size() - 2) == ",9");
+}
+
 int main() {
     namespace fs = std::filesystem;
     fs::path tmp = fs::temp_directory_path() / "houston_tests";
     fs::create_directories(tmp);
 
     testAxisValues();
+    testLiveColumnsAndMerge(tmp);
 
     masterFd = posix_openpt(O_RDWR | O_NOCTTY);
     if (masterFd < 0 || grantpt(masterFd) || unlockpt(masterFd)) {

@@ -24,6 +24,14 @@ if (MSVC)
             $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>   # report the real C++ standard
     )
 endif ()
+# Windows: link the C/C++ runtime statically so HoustonV3.exe runs on any Windows 10/11 PC
+# on its own: no Visual C++ Redistributable and no MinGW DLLs to ship next to it.
+# (Set before any target, GLFW included, is created.)
+if (MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+elseif (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")   # MinGW-w64
+    add_link_options(-static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
+endif ()
 if (WIN32)
     add_compile_definitions(
             _WIN32_WINNT=0x0A00        # Windows 10+, silences asio's warning in every file
@@ -53,6 +61,10 @@ add_executable(HoustonV3 src/main.cpp
         src/components/AlertPanel.h
         src/components/LiveDataPanel.cpp
         src/components/LiveDataPanel.h
+        src/components/ImuPanel.cpp
+        src/components/ImuPanel.h
+        src/components/WitMotion.h
+        src/components/RunMerge.h
         src/components/MimicPanel.cpp
         src/components/MimicPanel.h
         src/components/SweepPanel.cpp
@@ -64,6 +76,13 @@ add_executable(HoustonV3 src/main.cpp
         esp32/COBS.h
 )
 target_precompile_headers(HoustonV3 PRIVATE ${PCH_HEADER})
+if (WIN32)
+    # GUI app: no console window behind Houston. Keeps the standard main() entry point.
+    set_target_properties(HoustonV3 PROPERTIES WIN32_EXECUTABLE ON)
+    if (MSVC)
+        target_link_options(HoustonV3 PRIVATE /ENTRY:mainCRTStartup)
+    endif ()
+endif ()
 
 FetchContent_Declare(
         imgui
@@ -195,3 +214,26 @@ if (HOUSTON_TESTS AND NOT WIN32)
     enable_testing()
     add_test(NAME houston_tests COMMAND houston_tests)
 endif ()
+
+# Bluetooth for the WitMotion IMU panel. SimpleBLE is BUSL-1.1: free for non-commercial use (this team), see its LICENSE.md
+# Linux needs: sudo apt-get install libdbus-1-dev
+FetchContent_Declare(
+        simpleble
+        GIT_REPOSITORY https://github.com/simpleble/simpleble.git
+        GIT_TAG v1.4.0
+        GIT_SHALLOW YES
+)
+FetchContent_GetProperties(simpleble)
+if (NOT simpleble_POPULATED)
+    FetchContent_Populate(simpleble)
+    list(APPEND CMAKE_MODULE_PATH "${simpleble_SOURCE_DIR}/cmake/find")
+    set(SIMPLEBLE_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${simpleble_SOURCE_DIR}/simpleble" "${simpleble_BINARY_DIR}")
+endif ()
+target_link_libraries(HoustonV3 PRIVATE simpleble::simpleble)
+
+# After Stop Saving, open the new _merged.csv in the Graph repo's blade viewer (skipped when the script or Python is missing)
+set(BLADE_VIEWER_SCRIPT "${CMAKE_SOURCE_DIR}/../Graph/blade_imu/blade_torque.py" CACHE FILEPATH "blade_torque.py, run on each _merged.csv")
+execute_process(COMMAND python3 -c "import sys; print(sys.executable)" OUTPUT_VARIABLE _blade_py OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+set(BLADE_VIEWER_PYTHON "${_blade_py}" CACHE FILEPATH "Python with numpy and pandas, for the blade viewer")
+target_compile_definitions(HoustonV3 PRIVATE BLADE_VIEWER_SCRIPT="${BLADE_VIEWER_SCRIPT}" BLADE_VIEWER_PYTHON="${BLADE_VIEWER_PYTHON}")

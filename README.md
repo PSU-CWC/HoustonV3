@@ -19,6 +19,14 @@ needs internet access once.
   The program is `build\Release\HoustonV3.exe`.
 * Or open the folder in Visual Studio (*File > Open > Folder*), choose `HoustonV3.exe` as the
   startup item and press F5.
+* Or, without Visual Studio, with [WinLibs MinGW-w64](https://winlibs.com/) (UCRT) and CMake on the PATH:
+  ```
+  cmake -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build-mingw
+  ```
+  The program is `build-mingw\HoustonV3.exe`.
+* Either way the runtime is linked statically, so the `.exe` runs by itself on any 64-bit
+  Windows 10/11 PC: send just that one file. It needs a graphics driver with OpenGL 3.0+.
 
 **macOS**
 * Install the command line tools (`xcode-select --install`) and CMake (`brew install cmake`).

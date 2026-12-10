@@ -1,8 +1,12 @@
 #include "pch.h"
 
 #include <string>
+#include <csignal>
 #include <algorithm>
 #include <cmath>
+#ifdef _WIN32
+#include <windows.h>    // MessageBoxA for startup errors
+#endif
 #include "GLFW/glfw3.h" // Will drag system OpenGL headers
 #include "imgui_internal.h" // DockBuilder API
 
@@ -14,6 +18,7 @@
 #include "components/LiveDataPanel.h"
 #include "components/MimicPanel.h"
 #include "components/SweepPanel.h"
+#include "components/ImuPanel.h"
 #include "telemetry/TelemetryStore.h"
 #include "consumer/TelemetryConsumer.h"
 #include "consumer/AlertConsumer.h"
@@ -30,8 +35,25 @@
 #pragma comment(lib, "legacy_stdio_definitions")
 #endif
 
+static std::string g_lastGlfwError;
+
 static void glfw_error_callback(int error, const char *description) {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
+    g_lastGlfwError = description ? description : "";
+}
+
+// The Windows build has no console, so a startup failure (typically no OpenGL 3.0 driver,
+// e.g. over Remote Desktop or in a VM without 3D acceleration) would otherwise exit silently.
+static int startupFailed(const char *what) {
+    std::string msg = std::string(what);
+    if (!g_lastGlfwError.empty()) msg += "\n\n" + g_lastGlfwError;
+    msg += "\n\nHouston needs a graphics driver with OpenGL 3.0 or newer. "
+           "Update the graphics driver, or run Houston on the PC itself rather than over Remote Desktop.";
+    fprintf(stderr, "%s\n", msg.c_str());
+#ifdef _WIN32
+    MessageBoxA(nullptr, msg.c_str(), "Houston could not start", MB_OK | MB_ICONERROR);
+#endif
+    return 1;
 }
 
 // Default arrangement of the panels:
@@ -62,6 +84,7 @@ static void buildDefaultLayout(ImGuiID dockspaceId, ImVec2 size) {
     ImGui::DockBuilderDockWindow("Telemetry", centerBottom);
     ImGui::DockBuilderDockWindow("Turbine Mimic", rightTop);
     ImGui::DockBuilderDockWindow("Alerts", right);
+    ImGui::DockBuilderDockWindow("IMU (Bluetooth)", right);   // tab next to Alerts
     ImGui::DockBuilderFinish(dockspaceId);
 }
 
@@ -86,7 +109,12 @@ static void updateUiScale(GLFWwindow *window, const ImGuiStyle &baseStyle) {
     style.FontScaleMain = scale;
 }
 
+// Ctrl+C in Terminal ends the main loop like closing the window, so cleanup still releases the IMU sensors
+static volatile std::sig_atomic_t quitRequested = 0;
+
 int main(int, char **) {
+    std::signal(SIGINT, [](int) { quitRequested = 1; });
+    std::signal(SIGTERM, [](int) { quitRequested = 1; });
     TelemetryStore telemetryStore;
     std::vector<Component *> components;
 
@@ -100,16 +128,21 @@ int main(int, char **) {
     // ControlPanel goes first: it pumps the serial port each frame.
     auto *controlPanel = new ControlPanel("Control Panel", &dispatcher, &components, &telemetryStore);
     components.push_back(controlPanel);
-    components.push_back(new TelemetryPanel("Telemetry Panel", &dispatcher, &telemetryStore));
+    auto *imuPanel = new ImuPanel("IMU", &dispatcher);
+    auto *telemetryPanel = new TelemetryPanel("Telemetry Panel", &dispatcher, &telemetryStore);
+    telemetryPanel->imu = imuPanel;
+    components.push_back(telemetryPanel);
     components.push_back(new AlertPanel("Alert Panel", &dispatcher));
     auto *liveDataPanel = new LiveDataPanel("Live Data", &dispatcher);
+    telemetryPanel->liveData = liveDataPanel;
     components.push_back(liveDataPanel);
     components.push_back(new SweepPanel("Sweep", &dispatcher, liveDataPanel, &telemetryStore));
     components.push_back(new MimicPanel("Turbine Mimic", &dispatcher, &telemetryStore));
+    components.push_back(imuPanel);   // deleted at quit with the rest, which releases the sensors
 
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit())
-        return 1;
+        return startupFailed("Could not initialise the windowing system (GLFW).");
     // Decide GL+GLSL versions
 #if defined(IMGUI_IMPL_OPENGL_ES2)
     const char* glsl_version = "#version 100";
@@ -132,7 +165,7 @@ int main(int, char **) {
 
     GLFWwindow *window = glfwCreateWindow(1440, 860, "Houston", nullptr, nullptr);
     if (window == nullptr)
-        return 1;
+        return startupFailed("Could not open an OpenGL 3.0 window.");
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1); // Enable vsync
 
@@ -163,7 +196,7 @@ int main(int, char **) {
     ImVec4 clear_color = ImVec4(0.10f, 0.11f, 0.13f, 1.00f);
     bool layoutChecked = false;
 
-    while (!glfwWindowShouldClose(window)) {
+    while (!glfwWindowShouldClose(window) && !quitRequested) {
         glfwPollEvents();
         if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0) {
             // Minimised: the serial thread keeps logging; keep sweeps running and packets flowing.
